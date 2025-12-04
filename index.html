@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rainbowcrushers: An Airplane Shooter</title>
+    <style>
+        /* Base styling for the game environment */
+        body { 
+            margin: 0; 
+            background: #000; 
+            overflow: hidden; 
+            font-family: 'Courier New', monospace; 
+            user-select: none; 
+            touch-action: none; /* Prevent browser touch actions */
+        }
+        /* canvas fills the screen */
+        canvas { 
+            display: block; 
+            margin: 0 auto; 
+            outline: none; 
+            background: #000; 
+        }
+    </style>
+</head>
+<body>
+<canvas id="gameCanvas" tabindex="0"></canvas>
+
+<script>
+/**
+ * RAINBOWCRUSHERS: An Airplane Shooter By Gian Joseph P. Gonzales.
+ * The Game Development Project Proposal (5-Level Top-Down Shooter)
+ * * Features:
+ * - 5 Levels with a Boss Battle finale.
+ * - Color-matching combat system (ROYGBIV).
+ * - Player health regeneration via special Indigo enemies.
+ * - Unlockable Rainbow Laser weapon (5-minute duration) Multi Directional super Skill SS.
+ * - Responsive design for full-screen gameplay.
+ * - Simple background music and sound effects (including the Victory Song).
+ */
+
+// --- CONFIGURATION ---
+const CONSTANTS = {
+    LEVEL_DURATION: 3 * 60 * 60, // 3 minutes * 60 seconds * 60 FPS
+    PLAYER_SPEED: 7,
+    BULLET_SPEED: 12,
+    ENEMY_BULLET_SPEED: 5,
+    
+    // Rainbow Laser Mechanics
+    LASER_DURATION_FRAMES: 5 * 60 * 60, // 5 minutes 
+    BOSS_LASER_DAMAGE: 400 
+};
+
+const COLORS = {
+    RED:    { name: 'RED',    hex: '#FF0000' },
+    ORANGE: { name: 'ORANGE', hex: '#FFA500' },
+    YELLOW: { name: 'YELLOW', hex: '#FFFF00' },
+    GREEN:  { name: 'GREEN',  hex: '#008000' },
+    BLUE:   { name: 'BLUE',   hex: '#0000FF' },
+    INDIGO: { name: 'INDIGO', hex: '#4B0082' },
+    VIOLET: { name: 'VIOLET', hex: '#EE82EE' }
+};
+
+const GAME_STATE = { MENU: 0, PLAYING: 1, INSTRUCTIONS: 2, GAMEOVER: 3, VICTORY: 4, PAUSED: 5 };
+const KEYS = {}; // Holds keyboard state
+
+// --- AUDIO SYSTEM ---
+const AudioSys = {
+    ctx: null,
+    isPlaying: false,
+    musicInterval: null,
+    masterVolume: 0.8, 
+    
+    init() { 
+        if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)(); 
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+    },
+
+    playTone(freq, type, duration, baseVol = 0.1) {
+        if (!this.ctx || this.masterVolume <= 0) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        
+        const finalVol = baseVol * this.masterVolume;
+        
+        gain.gain.setValueAtTime(finalVol, this.ctx.currentTime);
+        // Exponential ramp for a clean cutoff sound
+        gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration); 
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration + 0.05); // Stop slightly after duration
+    },
+
+    playMusic() {
+        if (this.isPlaying) return;
+        this.isPlaying = true;
+        let note = 0;
+        // Simple ambient melody (A2, A2, B2, C3, A2, G#2, F#2, F#2)
+        const melody = [110, 0, 110, 0, 130, 0, 146, 0, 110, 0, 104, 0, 98, 98]; 
+        this.musicInterval = setInterval(() => {
+            if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+            if (melody[note] > 0) this.playTone(melody[note], 'square', 0.1, 0.2); 
+            note = (note + 1) % melody.length;
+        }, 150); // Tempo
+    },
+
+    stopMusic() { clearInterval(this.musicInterval); this.isPlaying = false; },
+    
+    playVictorySong() {
+        this.stopMusic(); 
+        // Cheerful, rising notes (C5, E5, G5, C6, rest, G5, C6)
+        const notes = [523, 659, 784, 1047, 0, 784, 1047]; 
+        const delays = [0, 150, 300, 450, 600, 750, 900];
+        
+        notes.forEach((freq, index) => {
+            if (freq > 0) {
+                setTimeout(() => {
+                    this.playTone(freq, 'sine', 0.2, 0.7);
+                }, delays[index]);
+            }
+        });
+    },
+
+    sfxShoot() { this.playTone(400, 'triangle', 0.05, 0.3); },
+    sfxRainbow() { this.playTone(700, 'sine', 0.05, 0.4); }, 
+    sfxEnemyShoot() { this.playTone(200, 'sawtooth', 0.1, 0.2); },
+    sfxHit()   { this.playTone(100, 'sawtooth', 0.08, 0.4); },
+    sfxLevel() { this.playTone(500, 'sine', 0.5, 0.5); } // Level up chime
+};
+
+// --- DRAWING HELPERS ---
+/**
+ * Draws a stylized player or enemy airplane.
+ * @param {CanvasRenderingContext2D} ctx - The canvas context.
+ * @param {number} x - X coordinate.
+ * @param {number} y - Y coordinate.
+ * @param {number} w - Width.
+ * @param {number} h - Height.
+ * @param {string} color - Hex color string.
+ * @param {'up'|'down'} direction - Direction of movement/facing.
+ * @param {number} flash - Flash timer for hit indication.
+ */
+function drawPlane(ctx, x, y, w, h, color, direction, flash = 0) {
+    ctx.save();
+    // Translate to center for rotation
+    ctx.translate(x + w/2, y + h/2);
+    // Rotate 180 degrees if facing down (for enemies)
+    if (direction === 'down') ctx.rotate(Math.PI); 
+    
+    ctx.fillStyle = flash > 0 ? '#FFFFFF' : color;
+    
+    // Main Body (Narrow rectangle)
+    ctx.fillRect(-w/6, -h/2, w/3, h); 
+    // Wings (Triangle shapes for aerodynamic look)
+    ctx.beginPath(); 
+    ctx.moveTo(-w/6, -h/4); ctx.lineTo(-w/2, h/4); ctx.lineTo(-w/6, h/6);
+    ctx.moveTo(w/6, -h/4); ctx.lineTo(w/2, h/4); ctx.lineTo(w/6, h/6);
+    ctx.fill();
+    // Tail stabilizers
+    ctx.beginPath(); 
+    ctx.moveTo(-w/6, h/3); ctx.lineTo(-w/3, h/2); ctx.lineTo(w/3, h/2); ctx.lineTo(w/6, h/3);
+    ctx.fill();
+    
+    // Cockpit (light blue/white for player only)
+    if (direction === 'up' && flash <= 0) {
+        ctx.fillStyle = '#CCF'; 
+        ctx.fillRect(-w/10, -h/3, w/5, h/5);
+    }
+    ctx.restore();
+}
+
+/**
+ * Draws the stylized boss ship.
+ */
+function drawBoss(ctx, x, y, w, h, color, flash = 0) {
+    ctx.save();
+    ctx.translate(x + w/2, y + h/2);
+    ctx.rotate(Math.PI); // Always facing down
+    
+    ctx.fillStyle = flash > 0 ? '#FFFFFF' : color;
+    
+    // Main large body
+    ctx.fillRect(-w/4, -h/2, w/2, h);
+    // Secondary wings (wider span)
+    ctx.beginPath();
+    ctx.moveTo(-w/4, -h/4); ctx.lineTo(-w, h/4); ctx.lineTo(-w/4, 0);
+    ctx.moveTo(w/4, -h/4); ctx.lineTo(w, h/4); ctx.lineTo(w/4, 0);
+    ctx.fill();
+    // Engine/Exhaust Nozzle
+    ctx.beginPath();
+    ctx.moveTo(0, h/2); ctx.lineTo(-w/3, h); ctx.lineTo(w/3, h);
+    ctx.fill();
+    ctx.restore();
+}
+
+// --- ENTITIES ---
+class Entity {
+    constructor(x, y, w, h, color) {
+        this.x = x; this.y = y; this.w = w; this.h = h;
+        this.color = color;
+        this.dead = false;
+    }
+}
+
+class Player extends Entity {
+    constructor(x, y) {
+        super(x, y, 40, 40, COLORS.RED); 
+        this.hp = 100; this.maxHp = 100;
+        this.indigoKills = 0; // Tracks kills for Rainbow Laser unlock
+        this.hasRainbowLaser = false; 
+    }
+
+    update(width, height) {
+        // Standard Movement based on keys
+        if ((KEYS['ArrowUp'] || KEYS['KeyW']) && this.y > 0) this.y -= CONSTANTS.PLAYER_SPEED;
+        if ((KEYS['ArrowDown'] || KEYS['KeyS']) && this.y < height - this.h) this.y += CONSTANTS.PLAYER_SPEED;
+        if ((KEYS['ArrowLeft'] || KEYS['KeyA']) && this.x > 80) this.x -= CONSTANTS.PLAYER_SPEED; // Accounting for sidebar
+        if ((KEYS['ArrowRight'] || KEYS['KeyD']) && this.x < width - this.w) this.x += CONSTANTS.PLAYER_SPEED;
+    }
+
+    draw(ctx) { drawPlane(ctx, this.x, this.y, this.w, this.h, this.color.hex, 'up'); }
+    
+    heal() { 
+        this.hp = this.maxHp; 
+        AudioSys.playTone(880, 'sine', 0.4, 0.5); // High-pitched healing chime
+    }
+}
+
+class Bullet extends Entity {
+    constructor(x, y, color, isEnemy = false, angleDeg = 0) { 
+        super(x, y, 8, 16, color);
+        
+        const speed = isEnemy ? CONSTANTS.ENEMY_BULLET_SPEED : CONSTANTS.BULLET_SPEED;
+        const angleRad = (angleDeg - 90) * Math.PI / 180; 
+        
+        this.dx = speed * Math.cos(angleRad);
+        this.dy = speed * Math.sin(angleRad);
+        
+        this.isEnemy = isEnemy;
+    }
+
+    update() {
+        this.x += this.dx;
+        this.y += this.dy;
+        // Kill bullet if out of bounds
+        if (this.y < -50 || this.y > window.innerHeight + 50 || this.x < -50 || this.x > window.innerWidth + 50) this.dead = true;
+    }
+    
+    draw(ctx) {
+        if (this.isEnemy) {
+            // Enemy shots (red glowing circle)
+            ctx.fillStyle = '#FFF'; ctx.beginPath();
+            ctx.arc(this.x + this.w/2, this.y + this.h/2, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#F00'; ctx.lineWidth = 2; ctx.stroke();
+        } else {
+            // Player shots (colored rectangles)
+            ctx.fillStyle = this.color.hex;
+            ctx.fillRect(this.x, this.y, this.w, this.h);
+        }
+    }
+}
+
+class Enemy extends Entity {
+    constructor(x, y, type, color, level) {
+        super(x, y, 40, 40, color);
+        this.type = type; 
+        this.flashTimer = 0; 
+        
+        let speedMult = (level >= 3) ? 1.2 : 1.0; 
+        this.dy = (type === 'boss' ? 0.4 : 1.0) * speedMult;
+        
+        // HP based on type (Boss 800, Indigo 30, Basic 15)
+        this.hp = type === 'boss' ? 800 : (type === 'indigo' ? 30 : 15);
+        this.maxHp = this.hp;
+        
+        this.shootChance = (level >= 3) ? 0.03 : 0.01; 
+        if (type === 'boss') { 
+            this.w = 180; this.h = 140; 
+            this.dx = 1.5; // Faster boss movement
+            this.shootChance = 0.06; 
+        }
+    }
+
+    update(width, game) {
+        if (this.flashTimer > 0) this.flashTimer--; 
+
+        if (this.type === 'boss') {
+            // Boss horizontal movement and boundary check
+            this.x += this.dx;
+            if (this.x <= 80 || this.x + this.w >= width) this.dx *= -1;
+            // Boss slight vertical oscillation
+            if (this.y < 50) this.y += 0.5; else if (this.y > 200) this.y -= 0.5;
+            
+            // Boss spawns minions frequently
+            if (Math.random() < 0.015) game.spawnEnemy(true); 
+        } else { 
+            this.y += this.dy; // Standard vertical movement
+        }
+
+        // Enemy shooting
+        if (Math.random() < this.shootChance) {
+            AudioSys.sfxEnemyShoot();
+            // Shoot downward (180 degrees)
+            game.bullets.push(new Bullet(this.x + this.w/2 - 4, this.y + this.h, this.color, true, 180));
+        }
+        
+        if (this.y > window.innerHeight) this.dead = true;
+    }
+
+    draw(ctx) { 
+        if (this.type === 'boss') drawBoss(ctx, this.x, this.y, this.w, this.h, this.color.hex, this.flashTimer);
+        else drawPlane(ctx, this.x, this.y, this.w, this.h, this.color.hex, 'down', this.flashTimer);
+    }
+    
+    hit() {
+        this.flashTimer = 5; // Start brief white flash
+    }
+}
+
+// --- MAIN GAME ENGINE LOGIC ---
+const Game = {
+    canvas: document.getElementById('gameCanvas'),
+    ctx: document.getElementById('gameCanvas').getContext('2d'),
+    state: GAME_STATE.MENU,
+    width: 0, height: 0,
+    
+    player: null, bullets: [], enemies: [], particles: [], stars: [],
+    level: 1, levelTimer: 0, waveTimer: 0,
+    
+    // Input/Firing State
+    isShooting: false,       // Normal autofire state (Spacebar)
+    isRainbowFiring: false,  // Rainbow laser state (K key)
+    shootTimer: 0,           // Standard shot cooldown
+    
+    // Rainbow Laser Timer & SFX Cooldown
+    rainbowLaserTimer: 0,    // Tracks the 5-minute duration
+    rainbowSfxCooldown: 0,   // Prevents sfx from playing every frame
+
+    resize() {
+        this.width = window.innerWidth;
+        this.height = window.innerHeight;
+        this.canvas.width = this.width;
+        this.canvas.height = this.height;
+    },
+
+    init() {
+        this.resize();
+        window.addEventListener('resize', () => this.resize());
+        
+        // --- Input Handling ---
+        window.addEventListener('keydown', e => {
+            AudioSys.init(); 
+            KEYS[e.code] = true;
+            if (e.code === 'KeyL') this.skipLevel(); // Debug cheat
+            if (e.code === 'KeyP') this.togglePause();
+            
+            if (e.code === 'KeyK' && this.state === GAME_STATE.PLAYING && this.player.hasRainbowLaser) {
+                this.isRainbowFiring = true;
+            }
+            if (e.code === 'Space' && this.state === GAME_STATE.PLAYING) {
+                this.isShooting = true;
+            }
+        });
+        
+        window.addEventListener('keyup', e => {
+            KEYS[e.code] = false;
+            if (e.code === 'KeyK') this.isRainbowFiring = false;
+            if (e.code === 'Space') this.isShooting = false;
+        });
+
+        // Touch/Click Input (Menu/Pause/Color Selection/Laser Activation)
+        this.canvas.addEventListener('mousedown', e => this.handleInput(e.clientX, e.clientY));
+        this.canvas.addEventListener('touchstart', e => {
+            e.preventDefault(); 
+            this.handleInput(e.touches[0].clientX, e.touches[0].clientY);
+        });
+
+        // Initial star field generation
+        for(let i=0; i<60; i++) this.stars.push({x: Math.random()*this.width, y: Math.random()*this.height, s: Math.random()*2 + 1});
+        this.loop();
+    },
+
+    reset() {
+        this.player = new Player(this.width / 2, this.height - 100);
+        this.bullets = []; this.enemies = []; this.particles = [];
+        this.level = 1; this.levelTimer = 0;
+        AudioSys.playMusic();
+        
+        this.isShooting = false;
+        this.isRainbowFiring = false;
+        this.shootTimer = 0;
+        this.rainbowLaserTimer = 0;
+        this.rainbowSfxCooldown = 0;
+    },
+
+    startLevel(lvl) {
+        this.level = lvl; 
+        this.levelTimer = 0; 
+        this.enemies = [];
+        AudioSys.sfxLevel();
+        this.createExplosion(this.width/2, this.height/2, '#FFF', 30); // Visual flair
+        
+        if (this.level === 5) {
+            this.spawnBoss();
+            // Rainbow Laser unlocked by default for the Boss Battle (Per Proposal)
+            if (this.player) this.player.hasRainbowLaser = true; 
+        }
+    },
+    
+    skipLevel() {
+        if (this.state === GAME_STATE.PLAYING && this.level < 5) this.startLevel(this.level + 1);
+    },
+
+    togglePause() {
+        if (this.state === GAME_STATE.PLAYING) {
+            this.state = GAME_STATE.PAUSED;
+            AudioSys.stopMusic();
+        } else if (this.state === GAME_STATE.PAUSED) {
+            this.state = GAME_STATE.PLAYING;
+            AudioSys.playMusic();
+        }
+    },
+
+    spawnEnemy(isMinion = false) {
+        const x = 80 + Math.random() * (this.width - 140);
+        let availableColors = [COLORS.RED, COLORS.ORANGE, COLORS.YELLOW];
+        // Levels 3+ introduce Green, Blue, Violet
+        if (this.level >= 3) availableColors = Object.values(COLORS).filter(c => c.name !== 'INDIGO');
+
+        // Chance to spawn special Indigo planes
+        if (!isMinion && Math.random() < 0.08) {
+            this.enemies.push(new Enemy(x, -50, 'indigo', COLORS.INDIGO, this.level));
+        } else {
+            const color = availableColors[Math.floor(Math.random() * availableColors.length)];
+            this.enemies.push(new Enemy(x, -50, 'basic', color, this.level));
+        }
+    },
+
+    spawnBoss() {
+        this.enemies.push(new Enemy(this.width/2 - 90, -200, 'boss', COLORS.RED, this.level));
+    },
+
+    // Standard single shot (non-laser)
+    shoot() {
+        AudioSys.sfxShoot();
+        this.bullets.push(new Bullet(this.player.x + this.player.w/2 - 4, this.player.y, this.player.color, false, 0));
+    },
+
+    handleInput(mx, my) {
+        window.focus();
+        AudioSys.init(); 
+        const centerX = this.width / 2;
+        const centerY = this.height / 2;
+        const btnW = 220, btnH = 50;
+
+        // PAUSE BUTTON (Top Right)
+        if (this.state === GAME_STATE.PLAYING && mx > this.width - 60 && my < 60) {
+            this.togglePause();
+            return;
+        }
+
+        // PAUSE MENU
+        if (this.state === GAME_STATE.PAUSED) {
+            // Volume Slider Area
+            if (mx > centerX - 100 && mx < centerX + 100 && my > centerY + 40 && my < centerY + 70) {
+                let pct = (mx - (centerX - 100)) / 200;
+                pct = Math.max(0, Math.min(1, pct));
+                AudioSys.masterVolume = pct;
+            }
+            // RESUME Button
+            else if (mx > centerX - 100 && mx < centerX + 100 && my > centerY - 60 && my < centerY - 10) {
+                this.togglePause();
+            }
+            // MAIN MENU Button
+            else if (mx > centerX - 100 && mx < centerX + 100 && my > centerY + 90 && my < centerY + 140) {
+                this.state = GAME_STATE.MENU;
+            }
+            return;
+        }
+
+        // MENU, GAME OVER, VICTORY SCREEN
+        if ([GAME_STATE.MENU, GAME_STATE.GAMEOVER, GAME_STATE.VICTORY].includes(this.state)) {
+            const playY = this.height / 2 - 25;
+            // Button 1: PLAY/RETRY
+            if (mx >= centerX - btnW/2 && mx <= centerX + btnW/2 && my >= playY && my <= playY + btnH) {
+                this.reset();
+                this.state = GAME_STATE.PLAYING;
+                this.startLevel(1); 
+            } 
+            // Button 2: INSTRUCTIONS/MAIN MENU
+            else if (mx >= centerX - btnW/2 && mx <= centerX + btnW/2 && my >= playY + 70 && my <= playY + 70 + btnH) {
+                if (this.state === GAME_STATE.MENU) {
+                    this.state = GAME_STATE.INSTRUCTIONS;
+                } 
+                else if (this.state === GAME_STATE.GAMEOVER || this.state === GAME_STATE.VICTORY) {
+                    this.state = GAME_STATE.MENU; 
+                }
+            }
+        } 
+        // INSTRUCTIONS SCREEN
+        else if (this.state === GAME_STATE.INSTRUCTIONS) {
+             // Back Button Area
+             if (mx >= centerX - btnW/2 && mx <= centerX + btnW/2 && my >= this.height/2 + 220) this.state = GAME_STATE.MENU;
+        } 
+        // PLAYING SCREEN
+        else if (this.state === GAME_STATE.PLAYING) {
+            // Color selection (Left Sidebar)
+            if (mx < 70) {
+                const colors = Object.values(COLORS);
+                const hPerColor = this.height / colors.length;
+                const idx = Math.floor(my / hPerColor);
+                if (colors[idx]) this.player.color = colors[idx];
+            } else {
+                // Click to activate Rainbow Laser
+                if (this.player.hasRainbowLaser) {
+                    // Set the laser duration timer (User can click/tap to activate)
+                    this.rainbowLaserTimer = CONSTANTS.LASER_DURATION_FRAMES;
+                    this.rainbowSfxCooldown = 0; 
+                }
+            }
+        }
+    },
+
+    update() {
+        // Star movement
+        this.stars.forEach(s => {
+            s.y += s.s;
+            if (s.y > this.height) { s.y = 0; s.x = 80 + Math.random() * (this.width - 80); } // Re-spawn above sidebar area
+        });
+
+        if (this.state !== GAME_STATE.PLAYING) return;
+
+        // --- GAME FLOW/LEVEL PROGRESSION ---
+        if (this.level < 5) {
+            this.levelTimer++;
+            if (this.levelTimer > CONSTANTS.LEVEL_DURATION) { 
+                this.startLevel(this.level + 1); 
+                return; 
+            }
+        }
+
+        // Enemy spawning (not during boss fight)
+        this.waveTimer++;
+        const spawnRate = (this.level >= 3) ? 100 : 150;
+        if (this.level !== 5 && this.waveTimer > spawnRate) {
+            this.spawnEnemy(); this.waveTimer = 0;
+        }
+
+        this.player.update(this.width, this.height);
+
+        // --- RAINBOW LASER LOGIC ---
+        if (this.isRainbowFiring && this.player.hasRainbowLaser) {
+            // Holding 'K' continuously reactivates the timer
+            this.rainbowLaserTimer = CONSTANTS.LASER_DURATION_FRAMES; 
+        }
+
+        if (this.rainbowLaserTimer > 0) {
+            this.rainbowLaserTimer--;
+            this.rainbowSfxCooldown = Math.max(0, this.rainbowSfxCooldown - 1);
+
+            if (this.rainbowSfxCooldown === 0) {
+                AudioSys.sfxRainbow();
+                this.rainbowSfxCooldown = 15; // SFX every 1/4th second
+            }
+            
+            // Damage Application
+            this.enemies.forEach(e => {
+                const playerCenter = this.player.x + this.player.w / 2;
+                const hitAreaStart = playerCenter - 50; 
+                const hitAreaEnd = playerCenter + 50;
+                
+                // Check if enemy is in the laser's general path (within 100px horizontal)
+                if (e.x + e.w > hitAreaStart && e.x < hitAreaEnd && e.y < this.player.y) {
+                     if (!e.dead) {
+                        if (e.type === 'boss') {
+                             // Boss takes continuous drain damage
+                            const continuousDamage = CONSTANTS.BOSS_LASER_DAMAGE / (3 * 60); // Total damage over 3 seconds of laser use
+                            e.hp -= continuousDamage; 
+                            e.hit();
+                        } else {
+                            // Standard enemies (instant kill on touch)
+                            e.hp = 0;
+                            
+                            // Check for special enemy rewards
+                            if (e.type === 'indigo') {
+                                this.player.indigoKills++;
+                                if (this.player.indigoKills % 2 === 0) this.player.heal();
+                            }
+                        }
+                        
+                        if (e.hp <= 0) { 
+                            e.dead = true; 
+                            this.createExplosion(e.x + e.w/2, e.y + e.h/2, e.color.hex);
+                        }
+                     }
+                }
+            });
+        }
+        // Check for victory condition (Boss defeated)
+        if (this.level === 5 && !this.enemies.some(e => e.type === 'boss') && this.state === GAME_STATE.PLAYING) {
+            this.state = GAME_STATE.VICTORY; 
+            AudioSys.playVictorySong(); 
+        }
+        // ------------------------------------
+
+        // --- Standard Autofire Logic ---
+        this.shootTimer++;
+        const standardFireRate = 8; // Fire 7.5 times per second
+        if (this.isShooting && this.shootTimer >= standardFireRate) {
+            this.shoot();
+            this.shootTimer = 0;
+        }
+        // --------------------------------
+
+        // Update/Filter Bullets (only enemy and standard player bullets remain)
+        this.bullets.forEach(b => b.update());
+        this.bullets = this.bullets.filter(b => !b.dead);
+
+        // --- Collision Detection & Enemy Logic ---
+        this.enemies.forEach(e => {
+            e.update(this.width, this);
+            
+            // Player Bullet Collision (Standard shots only)
+            this.bullets.filter(b => !b.isEnemy).forEach(b => {
+                if (!b.dead && !e.dead && b.x < e.x + e.w && b.x + b.w > e.x && b.y < e.y + e.h && b.y + b.h > e.y) {
+                    b.dead = true;
+                    e.hit(); 
+                    
+                    let damage = 2; 
+                    // Color Match = 10 (Full Damage)
+                    if (b.color.name === e.color.name) damage = 10; 
+                    // Wrong Color = 2 (Reduced Damage)
+                    
+                    e.hp -= damage;
+                    AudioSys.sfxHit();
+
+                    if (e.hp <= 0) {
+                        e.dead = true;
+                        this.createExplosion(e.x + e.w/2, e.y + e.h/2, e.color.hex);
+                        
+                        // Indigo Kill rewards
+                        if (e.type === 'indigo') {
+                            this.player.indigoKills++;
+                            if (this.player.indigoKills % 2 === 0) this.player.heal();
+                            // Unlock laser at 5 kills
+                            if (this.player.indigoKills >= 5) this.player.hasRainbowLaser = true; 
+                        }
+                    }
+                }
+            });
+
+            // Enemy Bullet Collision (Hits Player)
+            this.bullets.filter(b => b.isEnemy).forEach(b => {
+                if (!b.dead && b.x < this.player.x + this.player.w && b.x + b.w > this.player.x && b.y < this.player.y + this.player.h && b.y + b.h > this.player.y) {
+                    b.dead = true;
+                    this.damagePlayer(10);
+                }
+            });
+        });
+        this.enemies = this.enemies.filter(e => !e.dead);
+
+        // Particle updates
+        this.particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.life--; });
+        this.particles = this.particles.filter(p => p.life > 0);
+    },
+
+    damagePlayer(amount) {
+        this.player.hp -= amount;
+        this.createExplosion(this.player.x + 20, this.player.y + 20, '#FFF', 10);
+        AudioSys.playTone(100, 'sawtooth', 0.2, 0.5);
+        if (this.player.hp <= 0) {
+            this.state = GAME_STATE.GAMEOVER;
+            AudioSys.stopMusic();
+        }
+    },
+
+    createExplosion(x, y, color, count = 12) {
+        for(let i=0; i<count; i++) {
+            this.particles.push({ 
+                x: x, y: y, 
+                vx: (Math.random() - 0.5) * 8, 
+                vy: (Math.random() - 0.5) * 8, 
+                color: color, 
+                life: 30 
+            });
+        }
+    },
+    
+    // Draws the persistent 3-directional rainbow beam
+    drawRainbowLaser(ctx, player) {
+        if (this.rainbowLaserTimer <= 0) return;
+
+        const durationPct = this.rainbowLaserTimer / CONSTANTS.LASER_DURATION_FRAMES;
+        // Fade out alpha near expiration
+        const alpha = Math.min(1, durationPct * 10, 1); 
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        
+        const center = player.x + player.w / 2;
+        const yStart = player.y;
+
+        // Draw 3 beams with shifting rainbow colors using HSL
+        for (let i = 0; i < 3; i++) {
+            ctx.beginPath();
+            // Hue shifts over time
+            ctx.strokeStyle = `hsl(${(Date.now() / 5 + i * 40) % 360}, 100%, 70%)`;
+            ctx.lineWidth = 15 - (i * 3); // Center beam thicker (15, 12, 9)
+            ctx.lineCap = 'round';
+            
+            // Define three angles: straight up (0), slight left (-20), slight right (20)
+            let angle = i === 0 ? 0 : (i === 1 ? -20 : 20); 
+            let angleRad = angle * Math.PI / 180;
+            
+            // Calculate end point at top of the screen (y=0)
+            let xEnd = center + yStart * Math.tan(angleRad);
+            
+            ctx.moveTo(center, yStart);
+            ctx.lineTo(xEnd, 0);
+            ctx.stroke();
+        }
+        
+        ctx.restore();
+    },
+
+    draw() {
+        this.ctx.fillStyle = '#000';
+        this.ctx.fillRect(0, 0, this.width, this.height);
+        this.ctx.fillStyle = '#EEE';
+        // Draw background stars
+        this.stars.forEach(s => this.ctx.fillRect(s.x, s.y, s.s, s.s));
+
+        if (this.state === GAME_STATE.PLAYING || this.state === GAME_STATE.PAUSED) {
+            this.drawSidebar();
+            
+            this.drawRainbowLaser(this.ctx, this.player); 
+
+            this.player.draw(this.ctx);
+            this.bullets.forEach(b => b.draw(this.ctx));
+            this.enemies.forEach(e => e.draw(this.ctx));
+            
+            // Draw particles (explosions)
+            this.particles.forEach(p => { 
+                this.ctx.fillStyle = p.color; 
+                this.ctx.fillRect(p.x, p.y, 4, 4); 
+            });
+            
+            this.drawHUD();
+            
+            // Draw Pause Icon
+            this.ctx.strokeStyle = 'white'; this.ctx.lineWidth = 2;
+            this.ctx.strokeRect(this.width - 50, 20, 40, 40);
+            this.ctx.fillStyle = 'white';
+            this.ctx.fillRect(this.width - 42, 30, 8, 20);
+            this.ctx.fillRect(this.width - 26, 30, 8, 20);
+
+            if (this.state === GAME_STATE.PAUSED) this.drawPauseMenu();
+        } 
+        else if (this.state === GAME_STATE.MENU) this.drawMenu("RAINBOW CRUSHERS", "START MISSION", "INSTRUCTIONS");
+        else if (this.state === GAME_STATE.GAMEOVER) this.drawMenu("MISSION FAILED", "RETRY MISSION", "MAIN MENU");
+        else if (this.state === GAME_STATE.VICTORY) this.drawMenu("VICTORY!", "PLAY AGAIN", "MAIN MENU");
+        else if (this.state === GAME_STATE.INSTRUCTIONS) this.drawInstructions();
+    },
+
+    drawHUD() {
+        this.ctx.fillStyle = 'white'; this.ctx.font = 'bold 20px Courier New';
+        
+        // Player HP
+        this.ctx.fillText(`HP: ${this.player.hp}%`, 90, 30);
+        // Level Info
+        this.ctx.fillText(`LEVEL: ${this.level}/5`, 90, 60);
+        
+        // BOSS HEALTH BAR (Level 5 only)
+        if (this.level === 5) {
+            let boss = this.enemies.find(e => e.type === 'boss');
+            if (boss) {
+                const cx = this.width / 2;
+                const barW = 300;
+                this.ctx.fillStyle = '#555';
+                this.ctx.fillRect(cx - barW/2, 20, barW, 20); 
+                
+                const pct = Math.max(0, boss.hp / boss.maxHp);
+                this.ctx.fillStyle = '#F00';
+                this.ctx.fillRect(cx - barW/2, 20, barW * pct, 20); 
+                
+                this.ctx.strokeStyle = '#FFF';
+                this.ctx.strokeRect(cx - barW/2, 20, barW, 20);
+                this.ctx.fillStyle = 'white';
+                this.ctx.font = '14px Courier New';
+                this.ctx.textAlign = 'center';
+                this.ctx.fillText("BOSS HP", cx, 35);
+                this.ctx.textAlign = 'left';
+            }
+        }
+        
+        // Time/Status
+        let timeLeft = Math.max(0, Math.floor((CONSTANTS.LEVEL_DURATION - this.levelTimer)/60));
+        let timeString = this.level === 5 ? "BOSS BATTLE" : `TIME: ${timeLeft}`;
+        this.ctx.fillText(timeString, 240, 60);
+        
+        // Rainbow Laser Status
+        if (this.player.hasRainbowLaser) {
+            this.ctx.fillStyle = this.rainbowLaserTimer > 0 ? `hsl(${(Date.now() / 5) % 360}, 100%, 70%)` : '#555';
+            const laserTimeLeft = Math.floor(this.rainbowLaserTimer/60);
+            const status = this.rainbowLaserTimer > 0 ? `ACTIVE (${laserTimeLeft}s)` : `READY (HOLD 'K' or CLICK)`;
+            this.ctx.fillText(`RAINBOW LASER: ${status}`, 90, 90);
+        } else {
+            this.ctx.fillStyle = '#555';
+            this.ctx.fillText(`RAINBOW LASER: LOCKED (${5 - this.player.indigoKills} KILLS LEFT)`, 90, 90);
+        }
+        
+        // Autofire Status
+        this.ctx.fillStyle = this.isShooting ? '#0F0' : '#AAA';
+        this.ctx.fillText(`AUTOFIRE: HOLD 'SPACE'`, 90, 120);
+    },
+
+    drawPauseMenu() {
+        this.ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        this.ctx.fillRect(0, 0, this.width, this.height);
+
+        const cx = this.width / 2;
+        const cy = this.height / 2;
+
+        this.ctx.fillStyle = 'white';
+        this.ctx.textAlign = 'center';
+        this.ctx.font = 'bold 40px Courier New';
+        this.ctx.fillText("PAUSED", cx, cy - 100);
+
+        // RESUME Button
+        this.ctx.strokeStyle = 'white'; this.ctx.lineWidth = 2;
+        this.ctx.strokeRect(cx - 100, cy - 60, 200, 50);
+        this.ctx.font = '20px Courier New';
+        this.ctx.fillText("RESUME", cx, cy - 28);
+
+        // Volume Slider
+        this.ctx.fillText(`VOLUME: ${Math.round(AudioSys.masterVolume * 100)}%`, cx, cy + 30);
+        this.ctx.strokeRect(cx - 100, cy + 40, 200, 30); 
+        this.ctx.fillStyle = '#555';
+        this.ctx.fillRect(cx - 98, cy + 42, 196, 26); 
+        this.ctx.fillStyle = 'white';
+        this.ctx.fillRect(cx - 98, cy + 42, 196 * AudioSys.masterVolume, 26); 
+
+        // MAIN MENU Button
+        this.ctx.strokeStyle = 'white';
+        this.ctx.strokeRect(cx - 100, cy + 90, 200, 50);
+        this.ctx.fillStyle = 'white';
+        this.ctx.fillText("MAIN MENU", cx, cy + 122);
+        
+        this.ctx.textAlign = 'left';
+    },
+
+    drawSidebar() {
+        const colors = Object.values(COLORS);
+        const hPerColor = this.height / colors.length;
+        
+        // Draw color blocks
+        colors.forEach((c, i) => {
+            this.ctx.fillStyle = c.hex;
+            this.ctx.fillRect(0, i*hPerColor, 70, hPerColor);
+            // Highlight selected color
+            if (this.player.color.name === c.name) {
+                this.ctx.strokeStyle = 'white'; this.ctx.lineWidth = 4; this.ctx.strokeRect(2, i*hPerColor + 2, 66, hPerColor - 4);
+            }
+            // Color labels
+            this.ctx.fillStyle = 'white'; this.ctx.font = '10px sans-serif'; 
+            this.ctx.textAlign = 'center';
+            this.ctx.fillText(c.name, 35, i*hPerColor + hPerColor/2 + 5);
+            this.ctx.textAlign = 'left';
+        });
+        
+        // Separate sidebar from game area
+        this.ctx.strokeStyle = '#555'; this.ctx.lineWidth = 1;
+        this.ctx.beginPath();
+        this.ctx.moveTo(70.5, 0);
+        this.ctx.lineTo(70.5, this.height);
+        this.ctx.stroke();
+    },
+
+    drawMenu(title, btn1, btn2) {
+        this.ctx.fillStyle = 'white'; this.ctx.textAlign = 'center';
+        this.ctx.font = 'bold 40px Courier New';
+        this.ctx.fillText(title, this.width/2, this.height/2 - 120);
+        
+        const btnW = 220, btnH = 50;
+        const playY = this.height / 2 - 25;
+        
+        // Button 1
+        this.ctx.strokeStyle = '#0F0'; this.ctx.lineWidth = 3;
+        this.ctx.strokeRect(this.width/2 - btnW/2, playY, btnW, btnH);
+        this.ctx.font = '20px Courier New';
+        this.ctx.fillText(btn1, this.width/2, playY + 32);
+        
+        // Button 2
+        if (btn2) {
+            this.ctx.strokeStyle = 'white';
+            this.ctx.strokeRect(this.width/2 - btnW/2, playY + 70, btnW, btnH);
+            this.ctx.fillText(btn2, this.width/2, playY + 102);
+        }
+        this.ctx.textAlign = 'left';
+    },
+
+    drawInstructions() {
+        this.ctx.fillStyle = 'white'; this.ctx.textAlign = 'center';
+        this.ctx.font = 'bold 30px Courier New';
+        this.ctx.fillText("MISSION INSTRUCTIONS", this.width/2, 60);
+        this.ctx.font = '18px Courier New';
+        
+        const lines = [
+            "CONTROLS:",
+            "Movement: WASD or Arrow Keys",
+            "Autofire: Hold SPACE",
+            "Rainbow Laser: Hold 'K' or Click Screen",
+            "Pause: P key",
+            "",
+            "1. COLOR MATCHING (ROYGBIV):",
+            "   Select your color on the left sidebar.",
+            "   Matching Enemy Color = Full Damage.",
+            "",
+            "2. INDIGO PLANES (REWARDS):",
+            "   Kill 2: Full Health Regeneration.",
+            "   Kill 5: UNLOCK RAINBOW LASER.",
+            "",
+            "3. RAINBOW LASER (5 MIN. DURATION):",
+            "   Destroys standard enemies & drains Boss HP."
+        ];
+        
+        // Start texT.
+        const startY = 90;
+        const lineHeight = 25;
+
+        lines.forEach((line, i) => this.ctx.fillText(line, this.width/2, startY + (i * lineHeight)));
+        
+        // Back Button
+        this.ctx.strokeStyle = 'white';
+        this.ctx.strokeRect(this.width/2 - 110, this.height/2 + 220, 220, 50);
+        this.ctx.fillText("BACK TO MENU", this.width/2, this.height/2 + 252);
+        this.ctx.textAlign = 'left';
+    },
+
+    loop() {
+        this.update();
+        this.draw();
+        // Request next frame
+        requestAnimationFrame(() => this.loop());
+    }
+};
+
+// Start the game loop only after the window has loaded
+window.onload = function () {
+    Game.init();
+}
+</script>
+</body>
+</html>
